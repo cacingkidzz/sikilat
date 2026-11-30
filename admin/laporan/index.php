@@ -15,6 +15,159 @@ require_once INCLUDES_PATH . '/laporan.php';
 
 require_auth();
 
+/* ---------------------------------------------------------------------
+ * Proses POST: perbaikan dan penghapusan data peserta.
+ * ------------------------------------------------------------------ */
+if (is_post()) {
+    require_csrf();
+    $action = (string) post('action', '');
+
+    if ($action !== 'update_peserta' && $action !== 'delete_peserta') {
+        render_error_page(400, 'Aksi Tidak Dikenal', 'Permintaan tidak dapat diproses.');
+    }
+
+    $postExamId = (int) post('ujian_id', 0);
+    $hasilId = (int) post('hasil_id', 0);
+    $namaSiswa = crud_text(post('nama_siswa'), 100);
+    $nomorAbsen = crud_text(post('nomor_absen'), 20);
+    $kelasId = (int) post('kelas_id', 0);
+    $filterKelasId = (int) post('filter_kelas_id', 0);
+
+    $postExam = laporan_exam($postExamId);
+    if ($postExam === null) {
+        render_error_page(404, 'Ujian Tidak Ditemukan', 'Ujian yang diminta tidak tersedia atau bukan hak akses Anda.');
+    }
+
+    $returnQuery = ['ujian_id' => $postExamId];
+    if ($filterKelasId > 0 && laporan_class_valid($postExamId, $filterKelasId)) {
+        $returnQuery['kelas_id'] = $filterKelasId;
+    }
+    $returnUrl = 'admin/laporan/index.php?' . http_build_query($returnQuery);
+
+    $stmt = db()->prepare(
+        'SELECT id, kelas_id, nama_siswa, nomor_absen
+         FROM hasil_ujian
+         WHERE id = :id AND ujian_id = :ujian_id
+         LIMIT 1'
+    );
+    $stmt->execute(['id' => $hasilId, 'ujian_id' => $postExamId]);
+    $peserta = $stmt->fetch();
+
+    if ($peserta === false) {
+        render_error_page(404, 'Hasil Tidak Ditemukan', 'Hasil siswa yang diminta tidak tersedia pada ujian ini.');
+    }
+
+    if ($action === 'delete_peserta') {
+        try {
+            $delete = db()->prepare(
+                'DELETE FROM hasil_ujian WHERE id = :id AND ujian_id = :ujian_id'
+            );
+            $delete->execute(['id' => $hasilId, 'ujian_id' => $postExamId]);
+
+            $classNames = [];
+            foreach (laporan_classes($postExamId) as $classRow) {
+                $classNames[(int) $classRow['id']] = (string) $classRow['nama'];
+            }
+            $classLabel = $classNames[(int) $peserta['kelas_id']] ?? ('#' . (int) $peserta['kelas_id']);
+
+            log_aktivitas(
+                'hasil_ujian',
+                'hapus',
+                'Menghapus hasil peserta ' . (string) $peserta['nama_siswa']
+                . ' (absen ' . (string) $peserta['nomor_absen'] . ', kelas ' . $classLabel . ')'
+                . ' pada ujian ' . (string) $postExam['nama']
+            );
+
+            flash('success', 'Hasil peserta ' . (string) $peserta['nama_siswa'] . ' berhasil dihapus.');
+        } catch (PDOException $exception) {
+            error_log('[SIKILAT] Hapus hasil peserta gagal: ' . $exception->getMessage());
+            flash('error', 'Hasil peserta gagal dihapus. Silakan coba lagi.');
+        }
+
+        redirect($returnUrl);
+    }
+
+    $errors = [];
+    if ($namaSiswa === '') {
+        $errors[] = 'Nama siswa wajib diisi.';
+    }
+
+    if ($nomorAbsen === '') {
+        $errors[] = 'Nomor absen wajib diisi.';
+    }
+
+    if (!laporan_class_valid($postExamId, $kelasId)) {
+        $errors[] = 'Kelas yang dipilih bukan peserta ujian ini.';
+    }
+
+    if ($errors === []) {
+        $duplicate = db()->prepare(
+            'SELECT id FROM hasil_ujian
+             WHERE ujian_id = :ujian_id AND kelas_id = :kelas_id
+               AND nomor_absen = :nomor_absen AND id <> :id
+             LIMIT 1'
+        );
+        $duplicate->execute([
+            'ujian_id'    => $postExamId,
+            'kelas_id'    => $kelasId,
+            'nomor_absen' => $nomorAbsen,
+            'id'          => $hasilId,
+        ]);
+
+        if ($duplicate->fetch() !== false) {
+            $errors[] = 'Nomor absen ' . $nomorAbsen . ' sudah dipakai peserta lain di kelas tujuan.';
+        }
+    }
+
+    if ($errors !== []) {
+        flash('error', implode(' ', $errors));
+        redirect($returnUrl);
+    }
+
+    try {
+        $update = db()->prepare(
+            'UPDATE hasil_ujian
+             SET nama_siswa = :nama_siswa,
+                 nomor_absen = :nomor_absen,
+                 kelas_id = :kelas_id
+             WHERE id = :id AND ujian_id = :ujian_id'
+        );
+        $update->execute([
+            'nama_siswa'  => $namaSiswa,
+            'nomor_absen' => $nomorAbsen,
+            'kelas_id'    => $kelasId,
+            'id'          => $hasilId,
+            'ujian_id'    => $postExamId,
+        ]);
+
+        $classNames = [];
+        foreach (laporan_classes($postExamId) as $classRow) {
+            $classNames[(int) $classRow['id']] = (string) $classRow['nama'];
+        }
+        $oldClass = $classNames[(int) $peserta['kelas_id']] ?? ('#' . (int) $peserta['kelas_id']);
+        $newClass = $classNames[$kelasId] ?? ('#' . $kelasId);
+
+        log_aktivitas(
+            'hasil_ujian',
+            'ubah',
+            'Memperbaiki peserta ' . $namaSiswa . ' (absen ' . $nomorAbsen . '): '
+            . $oldClass . ' -> ' . $newClass . ' pada ujian ' . (string) $postExam['nama']
+        );
+
+        flash('success', 'Data peserta ' . $namaSiswa . ' berhasil diperbarui.');
+    } catch (PDOException $exception) {
+        error_log('[SIKILAT] Ubah peserta gagal: ' . $exception->getMessage());
+        flash(
+            'error',
+            $exception->getCode() === '23000'
+                ? 'Data tidak dapat disimpan karena nomor absen sudah dipakai di kelas tujuan.'
+                : 'Data peserta gagal diperbarui. Silakan coba lagi.'
+        );
+    }
+
+    redirect($returnUrl);
+}
+
 $examList = laporan_exams();
 
 $examId = (int) input('ujian_id', 0);
@@ -117,7 +270,7 @@ $breadcrumbs = [
 $pageStyles = ['css/laporan.css'];
 $useChartJs = true;
 $useDataTables = true;
-$pageScripts = ['js/laporan.js'];
+$pageScripts = ['js/laporan.js', 'js/crud.js'];
 
 require INCLUDES_PATH . '/header.php';
 ?>
@@ -531,6 +684,12 @@ require INCLUDES_PATH . '/header.php';
                                 'kelas_id'  => (int) $result['kelas_id'],
                                 'hasil_id'  => (int) $result['id'],
                             ]);
+                            $editRecord = [
+                                'hasil_id'    => (int) $result['id'],
+                                'nama_siswa'  => (string) $result['nama_siswa'],
+                                'nomor_absen' => (string) $result['nomor_absen'],
+                                'kelas_id'    => (int) $result['kelas_id'],
+                            ];
                             ?>
                             <tr>
                                 <td class="text-center fw-semibold text-secondary"><?= e($rankMap[(int) $result['id']] ?? '-') ?></td>
@@ -552,15 +711,93 @@ require INCLUDES_PATH . '/header.php';
                                     </span>
                                 </td>
                                 <td class="text-end">
-                                    <a href="<?= e(url($exportBase . 'pdf.php?' . $studentQuery)) ?>"
-                                       class="btn btn-sm btn-outline-danger" title="Laporan individu <?= e($result['nama_siswa']) ?>">
-                                        <i class="bi bi-file-earmark-person"></i>
-                                    </a>
+                                    <div class="d-inline-flex gap-1">
+                                        <button type="button" class="btn btn-sm btn-outline-primary"
+                                                data-bs-toggle="modal" data-bs-target="#modalEditSiswa"
+                                                data-record="<?= e(json_encode($editRecord, JSON_UNESCAPED_UNICODE)) ?>"
+                                                data-modal-title="Edit Data Siswa"
+                                                title="Edit data <?= e($result['nama_siswa']) ?>">
+                                            <i class="bi bi-pencil"></i>
+                                        </button>
+                                        <a href="<?= e(url($exportBase . 'pdf.php?' . $studentQuery)) ?>"
+                                           class="btn btn-sm btn-outline-secondary" title="Laporan individu <?= e($result['nama_siswa']) ?>">
+                                            <i class="bi bi-file-earmark-person"></i>
+                                        </a>
+                                        <form method="post" action="<?= e(url('admin/laporan/index.php')) ?>"
+                                              class="d-inline-flex"
+                                              data-confirm="Hapus hasil peserta &quot;<?= e($result['nama_siswa']) ?>&quot; (absen <?= e($result['nomor_absen']) ?>) dari ujian ini? Jawaban dan nilai siswa akan ikut terhapus dan tidak dapat dikembalikan."
+                                              data-confirm-title="Hapus Hasil Siswa">
+                                            <?= csrf_field() ?>
+                                            <input type="hidden" name="action" value="delete_peserta">
+                                            <input type="hidden" name="hasil_id" value="<?= (int) $result['id'] ?>">
+                                            <input type="hidden" name="ujian_id" value="<?= (int) $examId ?>">
+                                            <input type="hidden" name="filter_kelas_id" value="<?= (int) $classId ?>">
+                                            <button type="submit" class="btn btn-sm btn-outline-danger"
+                                                    title="Hapus hasil <?= e($result['nama_siswa']) ?>">
+                                                <i class="bi bi-trash"></i>
+                                            </button>
+                                        </form>
+                                    </div>
                                 </td>
                             </tr>
                         <?php endforeach; ?>
                     </tbody>
                 </table>
+            </div>
+        </div>
+
+        <div class="modal fade" id="modalEditSiswa" tabindex="-1" aria-labelledby="modalEditSiswaLabel" aria-hidden="true">
+            <div class="modal-dialog modal-dialog-centered">
+                <div class="modal-content">
+                    <form method="post" action="<?= e(url('admin/laporan/index.php')) ?>" data-crud-form>
+                        <?= csrf_field() ?>
+                        <input type="hidden" name="action" value="update_peserta">
+                        <input type="hidden" name="hasil_id" value="">
+                        <input type="hidden" name="ujian_id" value="<?= (int) $examId ?>">
+                        <input type="hidden" name="filter_kelas_id" value="<?= (int) $classId ?>">
+
+                        <div class="modal-header">
+                            <h5 class="modal-title" id="modalEditSiswaLabel" data-modal-title>Edit Data Siswa</h5>
+                            <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Tutup"></button>
+                        </div>
+
+                        <div class="modal-body">
+                            <div class="mb-3">
+                                <label for="editNamaSiswa" class="form-label">Nama Siswa <span class="text-danger">*</span></label>
+                                <input type="text" class="form-control" id="editNamaSiswa" name="nama_siswa"
+                                       maxlength="100" required autocomplete="off">
+                            </div>
+
+                            <div class="row g-3">
+                                <div class="col-sm-5">
+                                    <label for="editNomorAbsen" class="form-label">Nomor Absen <span class="text-danger">*</span></label>
+                                    <input type="text" class="form-control" id="editNomorAbsen" name="nomor_absen"
+                                           maxlength="20" required autocomplete="off">
+                                </div>
+                                <div class="col-sm-7">
+                                    <label for="editKelasSiswa" class="form-label">Kelas <span class="text-danger">*</span></label>
+                                    <select class="form-select" id="editKelasSiswa" name="kelas_id" required>
+                                        <?php foreach ($classes as $classOption): ?>
+                                            <option value="<?= (int) $classOption['id'] ?>"><?= e($classOption['nama']) ?></option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div class="form-text mt-3">
+                                <i class="bi bi-info-circle me-1"></i>
+                                Mengubah kelas akan memindahkan hasil ini ke rekap kelas tujuan. Nilai, jawaban, dan paket soal tidak berubah.
+                            </div>
+                        </div>
+
+                        <div class="modal-footer">
+                            <button type="button" class="btn btn-light border" data-bs-dismiss="modal">Batal</button>
+                            <button type="submit" class="btn btn-primary">
+                                <i class="bi bi-save me-1"></i> Simpan Perubahan
+                            </button>
+                        </div>
+                    </form>
+                </div>
             </div>
         </div>
 
